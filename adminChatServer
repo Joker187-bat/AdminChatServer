@@ -1,0 +1,597 @@
+import javax.swing.*;
+import java.awt.*;
+import java.awt.event.ActionEvent;
+import java.awt.event.ActionListener;
+import java.io.*;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Random;
+import java.util.stream.Collectors;
+
+// This single class is:
+// 1. A Swing GUI application
+// 2. A multi-threaded HTTP web server
+public class AdminChatServer extends JFrame {
+
+    // --- 1. Configuration (The 2 Passkeys) ---
+    private static final String ADMIN_USERNAME = "Taizen"; // New admin username
+    private static final String ADMIN_PASSWORD = "admin_pass_123"; // This was the old "ADMIN_KEY"
+    private static final String CLIENT_KEY = "client_pass_456";
+    private static final int PORT = 5000;
+
+    // --- 2. The "Temporary Database" ---
+    // A thread-safe list that stores messages only while the server is running.
+    private static final List<String> messages = Collections.synchronizedList(new ArrayList<>());
+
+    // --- 3. Admin GUI Components ---
+    private JTextArea chatArea;
+    private JTextField messageField;
+
+    /**
+     * Constructor: Builds the Admin Swing GUI
+     */
+    public AdminChatServer() {
+        setTitle("Admin Chat Server (Running on port " + PORT + ")");
+        setSize(500, 600);
+        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setLayout(new BorderLayout());
+
+        // --- Dark Theme Colors ---
+        Color darkBg = new Color(43, 43, 43); // #2b2b2b
+        Color mediumBg = new Color(60, 63, 65); // #3c3f41
+        Color lightText = new Color(224, 224, 224); // #e0e0e0
+        Font monoFont = new Font("Monospaced", Font.PLAIN, 12);
+        // --- End Theme ---
+
+        // The main chat log
+        chatArea = new JTextArea();
+        chatArea.setEditable(false);
+        chatArea.setFont(monoFont);
+        chatArea.setBackground(mediumBg);
+        chatArea.setForeground(lightText);
+        chatArea.setCaretColor(lightText); // Visible cursor
+        JScrollPane scrollPane = new JScrollPane(chatArea);
+        scrollPane.setBorder(BorderFactory.createEmptyBorder()); // Clean look
+
+        add(scrollPane, BorderLayout.CENTER);
+
+        // The bottom panel for sending messages
+        JPanel southPanel = new JPanel(new BorderLayout());
+        southPanel.setBackground(darkBg);
+        messageField = new JTextField();
+        messageField.setBackground(mediumBg);
+        messageField.setForeground(lightText);
+        messageField.setCaretColor(lightText);
+        messageField.setBorder(BorderFactory.createLineBorder(darkBg, 5)); // Padding
+
+        JButton sendButton = new JButton("Send (Admin)");
+        sendButton.setBackground(mediumBg);
+        sendButton.setForeground(lightText);
+        sendButton.setBorder(BorderFactory.createLineBorder(darkBg, 5));
+        
+        southPanel.add(messageField, BorderLayout.CENTER);
+        southPanel.add(sendButton, BorderLayout.EAST);
+        add(southPanel, BorderLayout.SOUTH);
+
+        // Action listener for the admin send button
+        sendButton.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                String msg = messageField.getText();
+                if (!msg.isEmpty()) {
+                    sendMessage("ADMIN", msg);
+                    messageField.setText("");
+                }
+            }
+        });
+        
+        // Finalize and show GUI
+        getContentPane().setBackground(darkBg); // Apply background to frame
+        setVisible(true);
+        log("Admin GUI started.");
+    }
+
+    /**
+     * Adds a message to the database and updates the admin GUI
+     */
+    private void sendMessage(String user, String message) {
+        String fullMessage = user + ": " + message;
+        messages.add(fullMessage);
+        
+        // Swing GUI updates must be done on the "Event Dispatch Thread"
+        SwingUtilities.invokeLater(() -> {
+            chatArea.append(fullMessage + "\n");
+            chatArea.setCaretPosition(chatArea.getDocument().getLength());
+        });
+    }
+
+    /**
+     * Logs a system message to the Admin GUI
+     */
+    private void log(String message) {
+        SwingUtilities.invokeLater(() -> {
+            chatArea.append("--- " + message + " ---\n");
+        });
+    }
+
+    /**
+     * Starts the built-in HTTP server
+     */
+    public void startHttpServer() throws IOException {
+        com.sun.net.httpserver.HttpServer server = 
+            com.sun.net.httpserver.HttpServer.create(new InetSocketAddress(PORT), 0);
+        
+        // Route 1: "/" (Root) - Serves the client login page
+        server.createContext("/", new RootHandler());
+
+        // Route 2: "/chat" (POST) - Clients send messages here
+        server.createContext("/chat", new ChatHandler());
+
+        // Route 3: "/messages" (GET) - Clients get messages from here
+        server.createContext("/messages", new MessagesHandler());
+        
+        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
+        server.start();
+        log("Web server started on http://localhost:" + PORT);
+        log("Use ngrok to make this server public.");
+    }
+
+    /**
+     * Helper method to send a simple text response to the client
+     */
+    private void sendResponse(com.sun.net.httpserver.HttpExchange exchange, int statusCode, String response) throws IOException {
+        exchange.getResponseHeaders().set("Content-Type", "text/plain");
+        exchange.sendResponseHeaders(statusCode, response.getBytes().length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(response.getBytes());
+        }
+    }
+
+    // --- 4. HTTP Handlers (Handling Web Client Requests) ---
+
+    /**
+     * Handler for "/"
+     * Serves the simple HTML/JS chat client GUI.
+     */
+    class RootHandler implements com.sun.net.httpserver.HttpHandler {
+        @Override
+        public void handle(com.sun.net.httpserver.HttpExchange exchange) throws IOException {
+            String html = getClientHtml();
+            exchange.getResponseHeaders().set("Content-Type", "text/html");
+            exchange.sendResponseHeaders(200, html.getBytes().length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(html.getBytes());
+            }
+        }
+    }
+
+    /**
+     * Handler for "/chat" (POST)
+     * Reads a JSON message from a client, validates key, and adds to chat.
+     */
+    class ChatHandler implements com.sun.net.httpserver.HttpHandler {
+        @Override
+        public void handle(com.sun.net.httpserver.HttpExchange exchange) throws IOException {
+            if (!"POST".equals(exchange.getRequestMethod())) {
+                sendResponse(exchange, 405, "Method Not Allowed");
+                return;
+            }
+
+            // Read the POST body (which is JSON)
+            String body = new BufferedReader(new InputStreamReader(exchange.getRequestBody(), StandardCharsets.UTF_8))
+                    .lines().collect(Collectors.joining("\n"));
+
+            // Simple, manual JSON parsing (avoids external libraries)
+            String key = parseSimpleJson(body, "key");
+            String user = parseSimpleJson(body, "username"); // This will be "user"
+            String msg = parseSimpleJson(body, "message");
+
+            // Check the CLIENT_KEY
+            if (!CLIENT_KEY.equals(key)) {
+                log("Failed client login attempt. User: " + user);
+                sendResponse(exchange, 403, "Forbidden: Invalid Key");
+                return;
+            }
+
+            // Key is valid, process the message
+            if (user != null && msg != null) {
+                sendMessage(user, msg);
+                sendResponse(exchange, 200, "Message Received");
+            } else {
+                sendResponse(exchange, 400, "Bad Request: Missing fields");
+            }
+        }
+    }
+
+    /**
+     * Handler for "/messages" (GET)
+     * Validates key from query parameter and returns all messages.
+     */
+    class MessagesHandler implements com.sun.net.httpserver.HttpHandler {
+        @Override
+        public void handle(com.sun.net.httpserver.HttpExchange exchange) throws IOException {
+            // Get the key from the URL: /messages?key=...
+            String query = exchange.getRequestURI().getQuery();
+            String key = "";
+            if (query != null && query.startsWith("key=")) {
+                key = query.substring(4);
+            }
+
+            // Check the CLIENT_KEY
+            if (!CLIENT_KEY.equals(key)) {
+                sendResponse(exchange, 403, "Forbidden: Invalid Key");
+                return;
+            }
+
+            // Key is valid, send all messages separated by a newline
+            String response = String.join("\n", messages);
+            sendResponse(exchange, 200, response);
+        }
+    }
+
+    // --- 5. Helper Methods ---
+
+    /**
+     * A very simple parser to get values from a JSON string like:
+     * {"key": "value", "username": "value"}
+     */
+    private String parseSimpleJson(String json, String field) {
+        try {
+            String search = "\"" + field + "\":\"";
+            int start = json.indexOf(search);
+            if (start == -1) return null;
+            start += search.length();
+            int end = json.indexOf("\"", start);
+            return json.substring(start, end);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * Returns the full HTML and JavaScript for the simple web client.
+     * --- THIS SECTION IS MODIFIED ---
+     */
+    private String getClientHtml() {
+        // This is a "Here-document" in Java 15+
+        return """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>Web Chat Client</title>
+            <style>
+                body { font-family: Arial, sans-serif; background: #f0f0f0; margin: 0; padding: 1em; }
+                #chat-window { height: 75vh; overflow-y: auto; border: 1px solid #ccc;
+                               background: #fff; padding: 10px; border-radius: 8px; }
+                pre { white-space: pre-wrap; margin: 5px 0; }
+                #form { display: flex; margin-top: 10px; }
+                input { flex-grow: 1; padding: 10px; border: 1px solid #ccc; border-radius: 8px; }
+                button { padding: 10px 15px; margin-left: 10px; background: #007bff; 
+                         color: white; border: none; border-radius: 8px; cursor: pointer; }
+            </style>
+        </head>
+        <body>
+            <h1>Simple Web Chat</h1>
+            <div id="chat-window"><pre>Loading...</pre></div>
+            <form id="form">
+                <!-- MODIFICATION: The username input is GONE -->
+                <input type="text" id="message" placeholder="Type a message..." required>
+                <button type="submit">Send</button>
+            </form>
+
+            <script>
+                const chatWindow = document.getElementById('chat-window');
+                const form = document.getElementById('form');
+                const messageInput = document.getElementById('message');
+                let CLIENT_KEY = '';
+
+                // 1. Prompt for the secret client key on load
+                function getKey() {
+                    CLIENT_KEY = prompt("Enter the secret client passkey:");
+                    if (!CLIENT_KEY) {
+                        chatWindow.innerHTML = "<pre>You must enter a key to connect.</pre>";
+                    } else {
+                        getMessages(); // Start polling
+                    }
+                }
+
+                // 2. Send a new message to the server
+                async function sendMessage(e) {
+                    e.preventDefault();
+                    // MODIFICATION: Username is hardcoded to "user"
+                    const username = "user";
+                    const message = messageInput.value;
+
+                    // MODIFICATION: Removed username from check
+                    if (!message || !CLIENT_KEY) return;
+
+                    await fetch('/chat', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            key: CLIENT_KEY,
+                            username: username,
+                            message: message
+                        })
+                    });
+                    
+                    messageInput.value = '';
+                    getMessages(); // Get update immediately
+                }
+
+                // 3. Get all messages from the server
+                async function getMessages() {
+                    if (!CLIENT_KEY) return;
+                    
+                    try {
+                        // Pass the key as a query parameter
+                        const response = await fetch('/messages?key=' + CLIENT_KEY);
+                        
+                        if (response.status === 403) {
+                            chatWindow.innerHTML = "<pre>CONNECTION FAILED: Invalid Passkey.</pre>";
+                            CLIENT_KEY = ''; // Clear the bad key
+                            return;
+                        }
+                        
+                        const text = await response.text();
+                        chatWindow.innerHTML = ''; // Clear chat
+                        
+                        // Render messages
+                        text.split('\\n').forEach(line => {
+                            if(line.trim()) {
+                                const pre = document.createElement('pre');
+                                pre.textContent = line;
+                                chatWindow.appendChild(pre);
+                            }
+                        });
+                        chatWindow.scrollTop = chatWindow.scrollHeight;
+
+                    } catch (e) {
+                        console.error(e);
+                        chatWindow.innerHTML = "<pre>Error connecting to server...</pre>";
+                    }
+                }
+
+                // --- Event Listeners ---
+                form.addEventListener('submit', sendMessage);
+                setInterval(getMessages, 3000); // Poll every 3 seconds
+                
+                // Start everything
+                getKey(); 
+            </script>
+        </body>
+        </html>
+        """;
+    }
+
+    // --- 6. Main Method (The Entry Point) ---
+    // --- THIS SECTION IS MODIFIED ---
+    public static void main(String[] args) {
+        // Set the Look and Feel *before* any components are created
+        try {
+            UIManager.setLookAndFeel("javax.swing.plaf.nimbus.NimbusLookAndFeel");
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+
+        // Run all Swing code on the Event Dispatch Thread
+        SwingUtilities.invokeLater(() -> {
+            
+            // 1. Show our new modal login dialog
+            LoginDialog dialog = new LoginDialog(null);
+            dialog.setVisible(true); // This blocks until the dialog is closed
+
+            // 2. Get credentials after dialog is closed
+            String username = dialog.getUsername();
+            String password = dialog.getPassword();
+            
+            // 3. Check credentials
+            if (ADMIN_USERNAME.equals(username) && ADMIN_PASSWORD.equals(password)) {
+                // 4. Key is correct! Start the main application.
+                try {
+                    AdminChatServer adminGUI = new AdminChatServer();
+                    // Start the Web Server
+                    adminGUI.startHttpServer();
+                    
+                } catch (IOException e) {
+                    JOptionPane.showMessageDialog(null, "Could not start server on port " + PORT + ": " + e.getMessage(), "Server Error", JOptionPane.ERROR_MESSAGE);
+                    System.exit(1);
+                }
+            } else {
+                // 5. Key is wrong
+                if (dialog.isLoginAttempted()) { // Only show if they actually clicked "Login"
+                    JOptionPane.showMessageDialog(null, "Invalid Credentials. Exiting.", "Login Failed", JOptionPane.ERROR_MESSAGE);
+                }
+                System.exit(0);
+            }
+        });
+    }
+
+    // --- 7. NEW: Inner class for the "Matrix" Login Dialog ---
+    
+    static class LoginDialog extends JDialog {
+        private JTextField usernameField;
+        private JPasswordField passwordField;
+        private String username = "";
+        private String password = "";
+        private boolean loginAttempted = false;
+
+        // Theme colors
+        private Color matrixGreen = new Color(0, 255, 70);
+        private Color darkBg = new Color(43, 43, 43);
+        private Color mediumBg = new Color(60, 63, 65);
+        private Color lightText = new Color(224, 224, 224);
+
+        public LoginDialog(JFrame parent) {
+            super(parent, "Admin Login", true); // 'true' makes it modal
+            
+            // 1. Create the Matrix background panel
+            MatrixPanel matrixPanel = new MatrixPanel();
+            matrixPanel.setLayout(new GridBagLayout()); // Use GridBag to center the login form
+            
+            // 2. Create the login form panel
+            JPanel formPanel = new JPanel(new GridBagLayout());
+            formPanel.setOpaque(false); // Make it transparent
+            
+            GridBagConstraints gbc = new GridBagConstraints();
+            gbc.insets = new Insets(5, 5, 5, 5);
+            gbc.fill = GridBagConstraints.HORIZONTAL;
+
+            // Username Label
+            JLabel userLabel = new JLabel("USERNAME:");
+            userLabel.setForeground(matrixGreen);
+            userLabel.setFont(new Font("Monospaced", Font.BOLD, 14));
+            gbc.gridx = 0; gbc.gridy = 0; gbc.anchor = GridBagConstraints.LINE_END;
+            formPanel.add(userLabel, gbc);
+
+            // Username Field
+            usernameField = new JTextField(20);
+            styleTextField(usernameField);
+            gbc.gridx = 1; gbc.gridy = 0; gbc.anchor = GridBagConstraints.LINE_START;
+            formPanel.add(usernameField, gbc);
+
+            // Password Label
+            JLabel passLabel = new JLabel("PASSWORD:");
+            passLabel.setForeground(matrixGreen);
+            passLabel.setFont(new Font("Monospaced", Font.BOLD, 14));
+            gbc.gridx = 0; gbc.gridy = 1; gbc.anchor = GridBagConstraints.LINE_END;
+            formPanel.add(passLabel, gbc);
+
+            // Password Field
+            passwordField = new JPasswordField(20);
+            styleTextField(passwordField);
+            gbc.gridx = 1; gbc.gridy = 1; gbc.anchor = GridBagConstraints.LINE_START;
+            formPanel.add(passwordField, gbc);
+
+            // Login Button
+            JButton loginButton = new JButton("ACCESS");
+            loginButton.setBackground(mediumBg);
+            loginButton.setForeground(matrixGreen);
+            loginButton.setFont(new Font("Monospaced", Font.BOLD, 14));
+            loginButton.setBorder(BorderFactory.createLineBorder(matrixGreen, 1));
+            loginButton.setOpaque(true);
+            
+            gbc.gridx = 0; gbc.gridy = 2; gbc.gridwidth = 2; gbc.anchor = GridBagConstraints.CENTER;
+            formPanel.add(loginButton, gbc);
+            
+            // Action for login button
+            ActionListener loginAction = e -> {
+                username = usernameField.getText();
+                password = new String(passwordField.getPassword());
+                loginAttempted = true;
+                dispose(); // Close the dialog
+            };
+            
+            loginButton.addActionListener(loginAction);
+            passwordField.addActionListener(loginAction); // Allow pressing Enter
+            
+            // 3. Add the transparent form panel on top of the matrix panel
+            matrixPanel.add(formPanel, new GridBagConstraints());
+            
+            // 4. Finalize dialog
+            setContentPane(matrixPanel);
+            pack();
+            setSize(450, 300);
+            setLocationRelativeTo(parent);
+            setDefaultCloseOperation(JDialog.DISPOSE_ON_CLOSE);
+            matrixPanel.start(); // Start the animation
+        }
+        
+        // Helper to style text fields
+        private void styleTextField(JTextField field) {
+            field.setBackground(mediumBg);
+            field.setForeground(lightText);
+            field.setCaretColor(matrixGreen);
+            field.setFont(new Font("Monospaced", Font.PLAIN, 14));
+            field.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(matrixGreen, 1),
+                BorderFactory.createEmptyBorder(5, 5, 5, 5)
+            ));
+        }
+
+        // Getters for the credentials
+        public String getUsername() { return username; }
+        public String getPassword() { return password; }
+        public boolean isLoginAttempted() { return loginAttempted; }
+    }
+
+    // --- 8. NEW: Inner class for the "Matrix" Animation Panel ---
+    
+    static class MatrixPanel extends JPanel implements ActionListener {
+        private final int FONT_SIZE = 16;
+        private final Font matrixFont = new Font("Monospaced", Font.PLAIN, FONT_SIZE);
+        private final Color matrixGreen = new Color(0, 255, 70);
+        private final Color background = Color.BLACK;
+        
+        private int[] yPositions;
+        private final Random random = new Random();
+        private final Timer timer = new Timer(50, this); // Animation speed
+        private final char[] chars = "abcdefghijklmnopqrstuvwxyz0123456789".toCharArray();
+
+        public MatrixPanel() {
+            setBackground(background);
+            setDoubleBuffered(true);
+        }
+
+        public void start() {
+            // Initialize y positions array based on panel width
+            int columns = getWidth() / FONT_SIZE;
+            if (columns <= 0) columns = 40; // Default if not visible yet
+            yPositions = new int[columns];
+            
+            // Start drops at random y positions
+            for(int i = 0; i < yPositions.length; i++) {
+                yPositions[i] = random.nextInt(getHeight());
+            }
+            timer.start();
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            super.paintComponent(g);
+            
+            Graphics2D g2 = (Graphics2D) g;
+            g2.setFont(matrixFont);
+            
+            // Fade effect: draw a semi-transparent black rectangle over everything
+            g2.setColor(new Color(0, 0, 0, 40));
+            g2.fillRect(0, 0, getWidth(), getHeight());
+            
+            // Set drawing color to green
+            g2.setColor(matrixGreen);
+            
+            int columns = getWidth() / FONT_SIZE;
+            if (columns != yPositions.length) {
+                // Resize array if panel size changed
+                yPositions = new int[columns];
+                for(int i = 0; i < yPositions.length; i++) {
+                    yPositions[i] = random.nextInt(getHeight());
+                }
+            }
+            
+            // Draw each column
+            for (int i = 0; i < yPositions.length; i++) {
+                // Draw a random char at the current position
+                char randomChar = chars[random.nextInt(chars.length)];
+                g2.drawString(String.valueOf(randomChar), i * FONT_SIZE, yPositions[i]);
+                
+                // Move y position down
+                if (yPositions[i] > getHeight() && random.nextDouble() > 0.97) {
+                    yPositions[i] = 0; // Reset to top
+                } else {
+                    yPositions[i] += FONT_SIZE;
+                }
+            }
+        }
+
+        @Override
+        public void actionPerformed(ActionEvent e) {
+            repaint(); // Trigger paintComponent
+        }
+    }
+}
